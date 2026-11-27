@@ -289,6 +289,91 @@ compute_plant_support <- function(web_list, tree, plant_uniqueness,
     dplyr::mutate(excess_fd_loss = fd_loss - plant_loss, .after = fd_loss)
 }
 
+#' Join pollinator originality with its network position.
+#'
+#' Pulls together the metrics reviewed as candidate descriptions of a
+#' pollinator's network position (normalised degree, specialisation
+#' `hs`) with its trait-space position (originality) and the uniqueness of
+#' the plants it visits (partner uniqueness, from `compute_plant_support()`).
+#'
+#' @param trait_network data from `prepare_trait_network_data()`.
+#' @param plant_support data from `compute_plant_support()`.
+#'
+#' @return data tibble with one row per pollinator and site: `originality`,
+#'   `normalised_degree`, `hs` and `partner_uniqueness`. Pollinators with no
+#'   `partner_uniqueness` (no plant they visit has trait data, see
+#'   `compute_plant_support()`) are dropped.
+#' @export
+compute_originality_position <- function(trait_network, plant_support) {
+  trait_network |>
+    dplyr::select(site, species, originality, normalised_degree, hs) |>
+    dplyr::inner_join(
+      dplyr::select(plant_support, site, species, partner_uniqueness),
+      by = c("site", "species")
+    ) |>
+    dplyr::filter(!is.na(partner_uniqueness))
+}
+
+#' Functional diversity lost from each guild when a plant goes extinct.
+#'
+#' Two ways to lose functional richness when a plant goes extinct: directly,
+#' as a fraction of the site's plant FD (own guild); and through the
+#' pollinators left without any remaining plant partner, as a fraction of
+#' the site's pollinator FD (secondary extinction, the other guild).
+#' Dendrogram-based FD (Petchey & Gaston 2002), see `build_fd_tree()`.
+#'
+#' @param web_list named list of interaction matrices, plants as rows and
+#'   pollinators as columns, as returned by `get_interaction_matrix()`.
+#' @param plant_tree plant functional dendrogram, from `build_fd_tree()`.
+#'   Plants without traits (absent from the tree) are dropped from both
+#'   the numerator and the denominator, and are not removed one by one.
+#' @param pollinator_tree pollinator functional dendrogram, from
+#'   `build_fd_tree()`. Pollinators without traits (absent from the tree)
+#'   are dropped from both the numerator and the denominator.
+#'
+#' @return data tibble with one row per plant and site: `own_guild_loss`,
+#'   the fraction of the site's plant FD lost by removing the plant;
+#'   `secondary_guild_loss`, the fraction of the site's pollinator FD lost
+#'   to the pollinators left without a remaining partner; and
+#'   `extinct_pollinators`, a list column of the names of those pollinators
+#'   (empty if none).
+#' @export
+compute_guild_fd_loss <- function(web_list, plant_tree, pollinator_tree) {
+  guild_fd <- function(tree) {
+    membership <- get_edge_membership(tree)
+    function(species) {
+      present <- matrix(tree$tip.label %in% species, ncol = 1)
+      compute_dendrogram_fd(membership, tree$edge.length, present)
+    }
+  }
+  plant_fd <- guild_fd(plant_tree)
+  pollinator_fd <- guild_fd(pollinator_tree)
+  lapply(names(web_list), function(s) {
+    links <- web_list[[s]] > 0
+    plants <- intersect(rownames(links), plant_tree$tip.label)
+    pollinators <- intersect(colnames(links), pollinator_tree$tip.label)
+    fd_plants_all <- plant_fd(plants)
+    fd_pollinators_all <- pollinator_fd(pollinators)
+    lapply(plants, function(p) {
+      remaining_plants <- setdiff(plants, p)
+      alive_pollinators <- pollinators[
+        colSums(links[remaining_plants, pollinators, drop = FALSE]) > 0
+      ]
+      extinct_pollinators <- setdiff(pollinators, alive_pollinators)
+      tibble::tibble(
+        site = s,
+        species = p,
+        own_guild_loss = 1 - plant_fd(remaining_plants) / fd_plants_all,
+        secondary_guild_loss =
+          1 - pollinator_fd(alive_pollinators) / fd_pollinators_all,
+        extinct_pollinators = list(extinct_pollinators)
+      )
+    }) |>
+      dplyr::bind_rows()
+  }) |>
+    dplyr::bind_rows()
+}
+
 #' Plot the plant dendrogram before and after a pollinator is removed.
 #'
 #' Branches counted in the site's FD are highlighted; plants lost with the

@@ -4,7 +4,6 @@ source(here::here("R", "analyse-coux.R"))
 source(here::here("R", "utils.R"))
 source(here::here("R", "contributions.R"))
 source(here::here("R", "sem.R"))
-source(here::here("R", "gbif.R"))
 source(here::here("R", "simulation.R"))
 tar_option_set(
   packages = c(
@@ -49,6 +48,12 @@ list(
   tar_quarto(
     report_model,
     "reports/trait-matching-model.qmd",
+    quarto_args = c("--embed-resources"),
+    quiet = TRUE
+  ),
+  tar_quarto(
+    report_originality_fd_loss,
+    "reports/originality-fd-loss.qmd",
     quarto_args = c("--embed-resources"),
     quiet = TRUE
   ),
@@ -171,6 +176,7 @@ list(
     compute_robustness_contributions(web_list)
   ),
   tar_target(plant_fd_tree, build_fd_tree(plant_trait_pcoa)),
+  tar_target(pollinator_fd_tree, build_fd_tree(pollinator_trait_pcoa)),
   tar_target(
     fd_contributions,
     compute_fd_contributions(web_list, plant_fd_tree)
@@ -182,14 +188,12 @@ list(
     )
   ),
   tar_target(
-    gbif_months_file,
-    "data/raw/gbif/pollinator_months_nz.csv",
-    format = "file"
+    originality_position,
+    compute_originality_position(pollinator_trait_network, plant_support)
   ),
-  tar_target(gbif_months, read.csv(gbif_months_file)),
   tar_target(
-    pollinator_breadth,
-    compute_phenological_breadth(gbif_months, n = 10)
+    guild_fd_loss,
+    compute_guild_fd_loss(web_list, plant_fd_tree, pollinator_fd_tree)
   ),
   tar_target(
     pollinator_social_breadth,

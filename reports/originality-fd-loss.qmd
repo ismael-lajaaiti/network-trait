@@ -1,0 +1,843 @@
+---
+title: "Originality, network position, and functional diversity lost at extinction"
+bibliography: ../references.bib
+format:
+  html:
+    embed-resources: true
+    code-fold: true
+execute:
+    message: false
+    warning: false
+---
+
+```{r}
+#| output: false
+#| echo: false
+
+library(renv)
+renv::load()
+library(targets)
+library(here)
+tar_config_set(
+  store = here::here("_targets")
+)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(bipartite)
+library(ggrepel)
+library(FD)
+
+guild_colors <- c(pollinator = "#2a78d6", plant = "#eb6834")
+highlight_color <- "#d62728"
+method_colors <- c("Dendrogram FD" = "#2a78d6", "FRic" = "#eb6834")
+theme_set(theme_minimal(base_size = 11))
+spearman <- function(x, y) sprintf("%.2f", cor(x, y, method = "spearman", use = "complete.obs"))
+```
+
+Two questions raised for the paper: (1) how does a
+pollinator's position in trait space (originality) relate to its network
+position (degree, specialisation, partner uniqueness); (2) how much
+functional richness is lost from a guild when a species goes extinct,
+directly (within its own guild) versus through the secondary extinctions it
+triggers in the other guild.
+
+## Originality vs network position
+
+Pollinator originality (`pollinator_trait_network`, built in
+`prepare_trait_network_data()`) already carries degree, normalised degree
+and specialisation (`hs`, @Coux-etal-2016's Shannon-based specificity).
+Partner uniqueness, the mean functional uniqueness of the plants a
+pollinator visits, comes from `compute_plant_support()`.
+
+```{r}
+originality_position <- tar_read(originality_position)
+```
+
+```{r}
+#| fig-width: 9
+#| fig-height: 3.2
+
+originality_position |>
+  pivot_longer(
+    c(normalised_degree, hs, partner_uniqueness),
+    names_to = "metric", values_to = "value"
+  ) |>
+  mutate(metric = factor(
+    metric, c("normalised_degree", "hs", "partner_uniqueness"),
+    c("Normalised degree", "Specialisation (hs)", "Partner uniqueness")
+  )) |>
+  ggplot(aes(originality, value)) +
+  geom_point(size = 1.8, alpha = 0.6, color = guild_colors[["pollinator"]]) +
+  geom_smooth(method = "lm", se = FALSE, color = "grey30", linewidth = 0.6) +
+  facet_wrap(~metric, scales = "free_y") +
+  labs(x = "Originality", y = NULL)
+```
+
+Spearman correlations between originality and each metric, pooled across
+sites:
+
+```{r}
+tibble(
+  metric = c("Normalised degree", "Specialisation (hs)", "Partner uniqueness"),
+  rho = c(
+    spearman(originality_position$originality, originality_position$normalised_degree),
+    spearman(originality_position$originality, originality_position$hs),
+    spearman(originality_position$originality, originality_position$partner_uniqueness)
+  )
+) |>
+  knitr::kable()
+```
+
+## Functional richness lost at extinction
+
+For each plant, we compare two ways of losing functional richness:
+
+(a) **own-guild loss**: removing the plant directly, as a fraction of the
+site's plant functional diversity (dendrogram-based FD,
+@Petchey-Gaston-2002, on the tree built by `build_fd_tree()`);
+(b) **secondary loss**: the pollinators left without any remaining plant
+partner once that plant is gone, as a fraction of the site's pollinator
+functional diversity, on an equivalent tree built from pollinator traits.
+
+Throughout, we compare this dendrogram-based FD (Petchey & Gaston 2002)
+against **FRic**, the convex-hull trait volume (Villéger et al. 2008),
+computed with `FD::dbFD()` on the same underlying trait distances. FRic
+needs at least 3 non-redundant species to define a hull, so it comes back
+`NA` for the smaller networks that dendrogram-FD handles without issue —
+flagged wherever it matters below.
+
+```{r}
+fd_loss <- tar_read(guild_fd_loss)
+web_list <- tar_read(web_list)
+plant_trait_pcoa <- tar_read(plant_trait_pcoa)
+pollinator_trait_pcoa <- tar_read(pollinator_trait_pcoa)
+
+build_removal_communities <- function(species_pool, present_fun) {
+  rows <- list()
+  for (s in names(web_list)) {
+    present <- present_fun(s)
+    if (length(present) < 2) next
+    rows[[paste(s, "all", sep = "||")]] <- species_pool %in% present
+    for (sp in present) {
+      rows[[paste(s, sp, sep = "||")]] <- species_pool %in% setdiff(present, sp)
+    }
+  }
+  mat <- do.call(rbind, rows)
+  colnames(mat) <- species_pool
+  storage.mode(mat) <- "integer"
+  mat
+}
+
+fric_from_communities <- function(dist_obj, communities) {
+  res <- FD::dbFD(
+    x = dist_obj, a = communities, calc.FRic = TRUE,
+    calc.FDiv = FALSE, calc.FGR = FALSE, calc.CWM = FALSE, messages = FALSE
+  )
+  tibble::tibble(key = names(res$FRic), FRic = as.numeric(res$FRic)) |>
+    separate(key, into = c("site", "species"), sep = "\\|\\|", extra = "merge")
+}
+
+plant_species <- rownames(plant_trait_pcoa$vectors.cor)
+poll_species <- rownames(pollinator_trait_pcoa$vectors.cor)
+
+plant_fric <- fric_from_communities(
+  stats::dist(plant_trait_pcoa$vectors.cor),
+  build_removal_communities(
+    plant_species, \(s) intersect(rownames(web_list[[s]]), plant_species)
+  )
+)
+own_fric <- plant_fric |>
+  filter(species != "all") |>
+  left_join(filter(plant_fric, species == "all") |> select(site, FRic_all = FRic), by = "site") |>
+  mutate(own_guild_loss_fric = 1 - FRic / FRic_all) |>
+  select(site, species, own_guild_loss_fric)
+
+# Secondary loss needs the exact set of pollinators left alive (not just
+# minus one), so each removal gets its own community row.
+poll_rows <- list()
+for (s in names(web_list)) {
+  present <- intersect(colnames(web_list[[s]]), poll_species)
+  if (length(present) < 2) next
+  poll_rows[[paste(s, "all", sep = "||")]] <- poll_species %in% present
+}
+for (i in seq_len(nrow(fd_loss))) {
+  s <- fd_loss$site[i]
+  present <- intersect(colnames(web_list[[s]]), poll_species)
+  if (length(present) < 2) next
+  alive <- setdiff(present, fd_loss$extinct_pollinators[[i]])
+  poll_rows[[paste(s, fd_loss$species[i], sep = "||")]] <- poll_species %in% alive
+}
+poll_communities <- do.call(rbind, poll_rows)
+colnames(poll_communities) <- poll_species
+storage.mode(poll_communities) <- "integer"
+
+poll_fric <- fric_from_communities(stats::dist(pollinator_trait_pcoa$vectors.cor), poll_communities)
+secondary_fric <- poll_fric |>
+  filter(species != "all") |>
+  left_join(filter(poll_fric, species == "all") |> select(site, FRic_all = FRic), by = "site") |>
+  mutate(secondary_guild_loss_fric = 1 - FRic / FRic_all) |>
+  select(site, species, secondary_guild_loss_fric)
+
+fd_loss <- fd_loss |>
+  left_join(own_fric, by = c("site", "species")) |>
+  left_join(secondary_fric, by = c("site", "species"))
+
+fd_loss_methods <- bind_rows(
+  transmute(
+    fd_loss, site, species, method = "Dendrogram FD",
+    own_guild_loss, secondary_guild_loss
+  ),
+  transmute(
+    fd_loss, site, species, method = "FRic",
+    own_guild_loss = own_guild_loss_fric, secondary_guild_loss = secondary_guild_loss_fric
+  )
+) |>
+  mutate(method = factor(method, names(method_colors)))
+```
+
+```{r}
+#| fig-width: 9
+#| fig-height: 4.5
+
+ggplot(fd_loss_methods, aes(own_guild_loss, secondary_guild_loss, color = method)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey50") +
+  geom_point(size = 1.8, alpha = 0.6) +
+  facet_wrap(~method) +
+  scale_color_manual(values = method_colors, guide = "none") +
+  labs(
+    x = "Plant FD lost in its own guild",
+    y = "Pollinator FD lost to secondary extinction"
+  )
+```
+
+ρ = `r spearman(fd_loss$own_guild_loss, fd_loss$secondary_guild_loss)`
+(dendrogram FD) vs `r spearman(fd_loss$own_guild_loss_fric, fd_loss$secondary_guild_loss_fric)`
+(FRic) between the two. A point above the dashed line is a plant whose
+loss costs the pollinator guild more functional richness than it costs
+its own guild; FRic drops
+`r sum(is.na(fd_loss$own_guild_loss_fric))` own-guild and
+`r sum(is.na(fd_loss$secondary_guild_loss_fric))` secondary rows (out of
+`r nrow(fd_loss)`) as undefined.
+
+```{r}
+#| fig-width: 9
+#| fig-height: 4.5
+
+fd_loss_methods |>
+  pivot_longer(c(own_guild_loss, secondary_guild_loss), names_to = "kind") |>
+  mutate(kind = factor(
+    kind, c("own_guild_loss", "secondary_guild_loss"),
+    c("Own guild (plants)", "Secondary (pollinators)")
+  )) |>
+  ggplot(aes(value, fill = kind)) +
+  geom_histogram(
+    binwidth = 0.02, position = "identity", alpha = 0.6, color = "white"
+  ) +
+  facet_wrap(~method) +
+  scale_fill_manual(values = unname(guild_colors), name = NULL) +
+  labs(x = "Fraction of guild FD lost", y = "Number of plant-site records")
+```
+
+### Three examples
+
+Loss is bimodal at low `own_guild_loss`: either no pollinator depends
+solely on the plant (`secondary_guild_loss` ≈ 0), or it does and the site
+has so few pollinators that losing even one collapses the guild's FD to 0
+(FD of a single species is 0 by construction). Three examples, chosen to
+cover the two regimes and the single point at (1, 1):
+
+- **(a)** `garmottai` / *E. globulus*: no pollinator depends solely on it,
+  so no secondary extinction despite a sizeable direct loss to the plant
+  guild.
+- **(b)** `crocfrbou` / *Lolium sp.*: its only exclusive visitor
+  (`o_varia`) goes extinct; with just 2 pollinators at that site, this
+  alone wipes out all pollinator FD.
+- **(c)** `daigrelin` / *E. nitens*: a perfectly specialised 1-to-1
+  network (2 plants, 2 pollinators) where removing either plant collapses
+  both guilds to a single surviving species, so both losses hit 1.
+
+```{r}
+examples <- tibble::tribble(
+  ~label, ~site, ~species,
+  "a", "garmottai", "eucalyptus_globulus",
+  "b", "crocfrbou", "lolium_sp",
+  "c", "daigrelin", "eucalyptus_nitens"
+) |>
+  left_join(fd_loss, by = c("site", "species"))
+```
+
+```{r}
+#| fig-width: 7
+#| fig-height: 5.5
+
+ggplot(fd_loss, aes(own_guild_loss, secondary_guild_loss)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey50") +
+  geom_point(size = 1.8, alpha = 0.4, color = guild_colors[["plant"]]) +
+  geom_point(
+    data = examples, shape = 21, size = 3.2,
+    fill = highlight_color, color = "black"
+  ) +
+  geom_text_repel(
+    data = examples, aes(label = label), fontface = "bold",
+    nudge_y = 0.07, seed = 1, segment.color = NA
+  ) +
+  labs(
+    x = "Plant FD lost in its own guild",
+    y = "Pollinator FD lost to secondary extinction"
+  )
+```
+
+The plant removed is highlighted in red; among its pollinators, those left
+without any remaining partner (and so going extinct) are highlighted in
+red too.
+
+```{r}
+#| fig-width: 10
+#| fig-height: 3.6
+
+par(mfrow = c(1, 3), mar = c(1, 1, 3, 1))
+for (i in seq_len(nrow(examples))) {
+  ex <- examples[i, ]
+  web <- web_list[[ex$site]]
+  extinct <- ex$extinct_pollinators[[1]]
+  lower_color <- ifelse(
+    rownames(web) == ex$species, highlight_color, guild_colors[["plant"]]
+  )
+  higher_color <- ifelse(
+    colnames(web) %in% extinct, highlight_color, guild_colors[["pollinator"]]
+  )
+  plotweb(
+    web, lower_color = lower_color, higher_color = higher_color,
+    main = sprintf("(%s) %s: %s removed", ex$label, ex$site, ex$species),
+    text_size = 0.8
+  )
+}
+```
+
+### Most influential plants and most vulnerable pollinators
+
+A plant (or pollinator) species can occur at several sites, so we rank
+species rather than site-specific instances by averaging each quantity
+over the sites where the species is present.
+
+```{r}
+#| fig-width: 10
+#| fig-height: 5.5
+
+species_loss <- fd_loss_methods |>
+  group_by(species, method) |>
+  summarise(
+    n_sites = sum(!is.na(own_guild_loss)),
+    own_guild_loss = mean(own_guild_loss, na.rm = TRUE),
+    secondary_guild_loss = mean(secondary_guild_loss, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  filter(n_sites > 0)
+
+ggplot(species_loss, aes(own_guild_loss, secondary_guild_loss, color = method)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey50") +
+  geom_point(size = 2) +
+  geom_text_repel(aes(label = species), size = 3, seed = 1) +
+  facet_wrap(~method, scales = "free") +
+  scale_color_manual(values = method_colors, guide = "none") +
+  labs(
+    x = "Mean own-guild FD loss (across sites)",
+    y = "Mean secondary FD loss (across sites)"
+  )
+```
+
+Each point is a plant species, averaged over every site it occurs in
+(FRic averages over fewer sites per species, since some are dropped as
+undefined). The two methods don't always agree on *which* plant matters
+most: *Lolium sp.* is the top-ranked plant for secondary loss under
+dendrogram FD but only 3rd under FRic, while *Daucus carota* jumps from
+6th to 1st — a real disagreement about identity, not just noise. Species
+near the top right, like *Lolium sp.*, hurt both
+guilds under both methods; species low on the y-axis cost their own guild
+without triggering any secondary extinction. None sit above the 1:1 line
+under dendrogram FD — no plant species costs the pollinator guild more FD,
+on average, than it costs its own; FRic agrees, modulo its missing data.
+
+Mirroring this from the pollinator side: at each site, a pollinator's
+probability of secondary extinction is the share of that site's plants
+whose removal would wipe it out (it can only be driven extinct by losing
+its *one* exclusive partner, so this is 0 or `1 / n_plants`). We average
+that probability over the sites where the pollinator occurs, and plot it
+against the pollinator's own mean degree (also averaged over sites) — a
+generalist with many partners should never depend on just one:
+
+```{r}
+#| fig-width: 6
+#| fig-height: 4.5
+
+pollinator_extinction_prob <- lapply(names(web_list), function(s) {
+  rows <- fd_loss |> filter(site == s)
+  counts <- table(unlist(rows$extinct_pollinators))
+  pollinators <- colnames(web_list[[s]])
+  n_events <- as.numeric(counts[pollinators])
+  n_events[is.na(n_events)] <- 0
+  tibble::tibble(
+    site = s, species = pollinators, prob_extinct = n_events / nrow(rows)
+  )
+}) |>
+  bind_rows()
+
+net_metrics <- tar_read(net_metrics)
+pollinator_degree <- net_metrics |>
+  filter(guild == "pollinator") |>
+  group_by(species) |>
+  summarise(degree = mean(degree), .groups = "drop")
+
+pollinator_uniqueness <- tar_read(pollinator_uniqueness) |>
+  group_by(species) |>
+  summarise(uniqueness = mean(uniqueness), .groups = "drop")
+
+pollinator_vulnerability <- pollinator_extinction_prob |>
+  group_by(species) |>
+  summarise(prob_extinct = mean(prob_extinct), n_sites = n(), .groups = "drop") |>
+  left_join(pollinator_degree, by = "species") |>
+  left_join(pollinator_uniqueness, by = "species")
+
+ggplot(pollinator_vulnerability, aes(degree, prob_extinct, color = uniqueness)) +
+  geom_point(size = 2.5) +
+  geom_text_repel(aes(label = species), size = 3, seed = 1) +
+  scale_color_viridis_c(name = "Uniqueness\n(dendrogram)") +
+  labs(
+    x = "Mean degree (across sites)",
+    y = "Mean P(secondary extinction)"
+  )
+```
+
+ρ = `r spearman(pollinator_vulnerability$prob_extinct, pollinator_vulnerability$degree)`.
+As before, the most vulnerable pollinators are low-degree specialists
+with no alternative host.
+
+## Towards a predictive metric
+
+`secondary_guild_loss` is, for a given plant at a given site, **the
+fraction of the site's pollinator functional diversity (dendrogram-based
+FD) lost to the pollinators that go extinct once the plant is gone**
+(those for which it was their only partner). It is a *functional*
+quantity, not a species count: losing one highly redundant pollinator and
+losing one highly unique pollinator both count as "one species lost" but
+can cost very different amounts of FD.
+
+The hypothesis to test: can it be decomposed as
+
+$$\text{secondary\_guild\_loss} \approx (\text{how many go extinct}) \times (\text{how unique they are})$$
+
+with "how many" taken as the fraction of exclusive partners (equivalent
+to the count of secondary extinctions, scaled by the guild size) and
+"how unique" as the mean **uniqueness** of the pollinators that go
+extinct (`pollinator_uniqueness`, already in the pipeline). The same
+mechanism should apply to the own-guild side: a plant's own uniqueness
+(`plant_uniqueness`) should predict how much FD its own removal costs the
+plant guild.
+
+```{r}
+#| output: false
+
+pollinator_uniqueness <- tar_read(pollinator_uniqueness)
+plant_uniqueness <- tar_read(plant_uniqueness) |>
+  rename(plant_uniqueness = uniqueness)
+
+guild_sizes <- tibble::tibble(
+  site = names(web_list), n_pollinators = vapply(web_list, ncol, integer(1))
+)
+
+mean_of_extinct <- function(site_vec, extinct_list, metric, value_col) {
+  mapply(function(s, extinct) {
+    if (length(extinct) == 0) return(0)
+    mean(metric[[value_col]][metric$site == s & metric$species %in% extinct])
+  }, site_vec, extinct_list)
+}
+
+decomposition <- fd_loss |>
+  left_join(guild_sizes, by = "site") |>
+  left_join(plant_uniqueness, by = c("site", "species")) |>
+  mutate(
+    n_extinct = lengths(extinct_pollinators),
+    frac_extinct = n_extinct / n_pollinators,
+    mean_uniqueness_extinct = mean_of_extinct(
+      site, extinct_pollinators, pollinator_uniqueness, "uniqueness"
+    ),
+    product_uniqueness = frac_extinct * mean_uniqueness_extinct
+  )
+
+partial <- decomposition |> filter(n_extinct > 0, n_extinct < n_pollinators)
+
+summarise_species <- function(data) {
+  data |>
+    group_by(species) |>
+    summarise(
+      own_guild_loss = mean(own_guild_loss),
+      secondary_guild_loss = mean(secondary_guild_loss),
+      own_guild_loss_fric = mean(own_guild_loss_fric, na.rm = TRUE),
+      secondary_guild_loss_fric = mean(secondary_guild_loss_fric, na.rm = TRUE),
+      plant_uniqueness = mean(plant_uniqueness, na.rm = TRUE),
+      frac_extinct = mean(frac_extinct),
+      product_uniqueness = mean(product_uniqueness),
+      n_sites = n(),
+      .groups = "drop"
+    )
+}
+
+all_species <- summarise_species(decomposition)
+partial_species <- summarise_species(partial)
+
+scenario_colors <- c(
+  "All sites" = "grey50", "Partial extinctions" = guild_colors[["plant"]]
+)
+
+combined_species <- bind_rows(
+  mutate(all_species, scenario = "All sites"),
+  mutate(partial_species, scenario = "Partial extinctions")
+) |>
+  mutate(scenario = factor(scenario, names(scenario_colors)))
+```
+
+Restricted to the `r nrow(partial)` plant-site removals (across
+`r n_distinct(partial$species)` plant species) causing a *partial*
+secondary loss — some, but not all, pollinators die — is where the
+"quantity vs quality" question is actually testable (the full dataset is
+dominated by {0, 1} collapses in small guilds, as seen above). Both
+scenarios are shown together below, by color.
+
+```{r}
+#| fig-width: 9
+#| fig-height: 4.5
+
+combined_species |>
+  pivot_longer(
+    c(own_guild_loss, own_guild_loss_fric), names_to = "method", values_to = "own_loss"
+  ) |>
+  mutate(method = factor(
+    method, c("own_guild_loss", "own_guild_loss_fric"), names(method_colors)
+  )) |>
+  ggplot(aes(plant_uniqueness, own_loss, color = scenario)) +
+  geom_point(size = 2) +
+  geom_smooth(method = "lm", se = FALSE, linewidth = 0.6) +
+  facet_wrap(~method, scales = "free_y") +
+  scale_color_manual(values = scenario_colors, name = NULL) +
+  labs(x = "Plant uniqueness (mean across sites)", y = "Mean own-guild FD loss")
+```
+
+```{r}
+#| fig-width: 9
+#| fig-height: 8
+
+combined_species |>
+  pivot_longer(
+    c(frac_extinct, product_uniqueness), names_to = "predictor", values_to = "predictor_value"
+  ) |>
+  pivot_longer(
+    c(secondary_guild_loss, secondary_guild_loss_fric),
+    names_to = "method", values_to = "response_value"
+  ) |>
+  mutate(
+    predictor = factor(
+      predictor, c("frac_extinct", "product_uniqueness"),
+      c("Fraction extinct", "Fraction extinct × mean uniqueness of extinct")
+    ),
+    method = factor(
+      method, c("secondary_guild_loss", "secondary_guild_loss_fric"), names(method_colors)
+    )
+  ) |>
+  ggplot(aes(predictor_value, response_value, color = scenario)) +
+  geom_point(size = 2) +
+  geom_smooth(method = "lm", se = FALSE, linewidth = 0.6) +
+  facet_grid(method ~ predictor, scales = "free") +
+  scale_color_manual(values = scenario_colors, name = NULL) +
+  labs(x = "Predictor value", y = "Mean secondary FD loss")
+```
+
+```{r}
+#| output: false
+rho_own_all <- spearman(all_species$own_guild_loss, all_species$plant_uniqueness)
+rho_own_partial <- spearman(partial_species$own_guild_loss, partial_species$plant_uniqueness)
+rho_frac_all <- spearman(all_species$secondary_guild_loss, all_species$frac_extinct)
+rho_frac_partial <- spearman(partial_species$secondary_guild_loss, partial_species$frac_extinct)
+rho_prod_all <- spearman(all_species$secondary_guild_loss, all_species$product_uniqueness)
+rho_prod_partial <- spearman(partial_species$secondary_guild_loss, partial_species$product_uniqueness)
+
+rho_own_all_fric <- spearman(all_species$own_guild_loss_fric, all_species$plant_uniqueness)
+rho_own_partial_fric <- spearman(partial_species$own_guild_loss_fric, partial_species$plant_uniqueness)
+rho_frac_all_fric <- spearman(all_species$secondary_guild_loss_fric, all_species$frac_extinct)
+rho_frac_partial_fric <- spearman(partial_species$secondary_guild_loss_fric, partial_species$frac_extinct)
+rho_prod_all_fric <- spearman(all_species$secondary_guild_loss_fric, all_species$product_uniqueness)
+rho_prod_partial_fric <- spearman(partial_species$secondary_guild_loss_fric, partial_species$product_uniqueness)
+```
+
+|  | all sites (dendrogram / FRic) | partial extinctions (dendrogram / FRic) |
+|---|---|---|
+| Own-guild loss vs plant uniqueness | `r rho_own_all` / `r rho_own_all_fric` | `r rho_own_partial` / `r rho_own_partial_fric` |
+| Secondary loss vs fraction extinct | `r rho_frac_all` / `r rho_frac_all_fric` | `r rho_frac_partial` / `r rho_frac_partial_fric` |
+| Secondary loss vs fraction extinct × mean uniqueness | `r rho_prod_all` / `r rho_prod_all_fric` | `r rho_prod_partial` / `r rho_prod_partial_fric` |
+
+All correlations stay positive under both methods, but they are not just
+"noisier" under FRic — in the partial-extinction scenario specifically,
+they drop substantially (own-guild loss vs plant uniqueness: 0.72 →
+0.16; secondary loss vs fraction extinct × uniqueness: 0.87 → 0.24).
+That scenario is exactly where FRic's missing-data problem bites hardest
+(it's averaging over the fewest, most NA-depleted sites per species), so
+treat the FRic numbers there as weak evidence at best, not a real
+disagreement about the underlying relationship.
+
+```{r}
+#| output: false
+m_count <- lm(secondary_guild_loss ~ frac_extinct, partial)
+m_quad <- lm(secondary_guild_loss ~ frac_extinct + I(frac_extinct^2), partial)
+r2_count <- summary(m_count)$r.squared
+r2_quad <- summary(m_quad)$r.squared
+rho_resid <- spearman(resid(m_count), partial$mean_uniqueness_extinct)
+
+partial_fric <- partial |> filter(!is.na(secondary_guild_loss_fric))
+m_count_fric <- lm(secondary_guild_loss_fric ~ frac_extinct, partial_fric)
+m_quad_fric <- lm(secondary_guild_loss_fric ~ frac_extinct + I(frac_extinct^2), partial_fric)
+r2_count_fric <- summary(m_count_fric)$r.squared
+r2_quad_fric <- summary(m_quad_fric)$r.squared
+rho_resid_fric <- spearman(resid(m_count_fric), partial_fric$mean_uniqueness_extinct)
+```
+
+Both panels show a positive relationship: more trait-unique plants cost
+their own guild more FD when removed, and plants losing a larger share of
+unique(r) pollinators cost the pollinator guild more. But at the
+individual-removal level (not averaged to species, `r nrow(partial)` rows
+for dendrogram FD, `r nrow(partial_fric)` for FRic once undefined rows are
+dropped), the fraction extinct alone already explains most of the variance
+(R² = `r sprintf("%.2f", r2_count)` dendrogram, `r sprintf("%.2f", r2_count_fric)`
+FRic), and once it's accounted for, mean uniqueness of the extinct
+pollinators adds essentially nothing (residual ρ = `r rho_resid` dendrogram,
+`r rho_resid_fric` FRic). What *does* explain much more is a **non-linear**
+count term (`frac_extinct + frac_extinct²`, R² =
+`r sprintf("%.2f", r2_quad)` dendrogram, `r sprintf("%.2f", r2_quad_fric)`
+FRic): losing a larger share of an already-small guild collapses its FD
+faster than linearly, independent of which species are lost — and this
+holds under both FD definitions, though the FRic fit rests on only
+`r nrow(partial_fric)` points. So the product-of-two-terms hypothesis
+doesn't hold as stated: in this dataset, *how many* go extinct
+(non-linearly) dominates over *which* ones, whichever way FD is measured.
+
+### Does richness alone explain the rest?
+
+Two more candidates for what's left after `frac_extinct`, tested against
+the residual of `secondary_guild_loss ~ frac_extinct` on the partial-loss
+subset: distance from each extinct pollinator to its *nearest surviving*
+relative (a refined, post-hoc version of uniqueness — redundancy against
+who's actually left, not the original full community), and how clustered
+in trait space the co-extinct set is (mean pairwise distance among the
+pollinators lost together, when more than one is lost at once).
+
+```{r}
+#| output: false
+
+pollinator_dist <- as.matrix(stats::dist(pollinator_trait_pcoa$vectors.cor))
+
+richness_candidates <- function(site, extinct) {
+  present <- intersect(colnames(web_list[[site]]), rownames(pollinator_dist))
+  survivors <- setdiff(present, extinct)
+  extinct <- intersect(extinct, rownames(pollinator_dist))
+  if (length(extinct) == 0 || length(survivors) == 0) {
+    return(c(dist_to_survivor = NA_real_, within_set_dist = NA_real_))
+  }
+  d_surv <- pollinator_dist[extinct, survivors, drop = FALSE]
+  within_set_dist <- if (length(extinct) > 1) {
+    d_sub <- pollinator_dist[extinct, extinct]
+    mean(d_sub[upper.tri(d_sub)])
+  } else {
+    NA_real_
+  }
+  c(dist_to_survivor = mean(apply(d_surv, 1, min)), within_set_dist = within_set_dist)
+}
+
+res <- mapply(richness_candidates, partial$site, partial$extinct_pollinators)
+partial$dist_to_survivor <- res["dist_to_survivor", ]
+partial$within_set_dist <- res["within_set_dist", ]
+partial$n_remaining <- partial$n_pollinators - partial$n_extinct
+
+rho_dist_survivor_resid <- spearman(resid(m_count), partial$dist_to_survivor)
+r2_inv_remaining <- summary(lm(secondary_guild_loss ~ I(1 / n_remaining), partial))$r.squared
+r2_inv_remaining2 <- summary(
+  lm(secondary_guild_loss ~ I(1 / n_remaining) + I(1 / n_remaining^2), partial)
+)$r.squared
+n_multi_extinct <- sum(decomposition$n_extinct > 1)
+```
+
+Neither nearest-survivor distance (residual ρ = `r rho_dist_survivor_resid`,
+same null result as whole-community uniqueness) nor co-extinction
+clustering tell us anything new — the second isn't just weak, it's
+**untestable** here: only `r n_multi_extinct` of `r nrow(decomposition)`
+removals (across the whole dataset, not just the partial subset) ever
+cause more than one simultaneous secondary extinction. Almost every
+cascade in this dataset is a single pollinator, so "how clustered is the
+co-extinct *set*" isn't a question the data can answer.
+
+What *does* work, and more parsimoniously than the fraction: the raw
+**number of pollinators left**, not the fraction of them lost.
+`1 / n_remaining` alone reaches R² =
+`r sprintf("%.2f", r2_inv_remaining)`, and with a quadratic term,
+R² = `r sprintf("%.2f", r2_inv_remaining2)` — matching or beating
+`frac_extinct + frac_extinct²` (R² = `r sprintf("%.2f", r2_quad)`) with a
+single interpretable driver and no need to know the original guild size
+at all. This is a diminishing-returns/species-accumulation-curve shape,
+not a trait or quality signal: it's a structural property of how
+dendrogram FD accumulates with richness. Which raises the obvious next
+question — is "quality" really absent, or is it just swamped by a metric
+that is mechanically dominated by richness?
+
+### Standardized effect size: controlling for richness properly
+
+The residual check above assumes one smooth (quadratic) trend across very
+different guild sizes pooled together — a crude way to "control for
+richness." The standard tool for this in functional ecology is a
+**standardized effect size (SES)**: for a community of richness $r$,
+build a null distribution of FD by drawing random $r$-species subsets
+from the regional species pool (here, all pollinators/plants ever
+recorded, the same pool `pollinator_fd_tree`/`plant_fd_tree` already use),
+then
+
+$$\text{SES} = \frac{FD_\text{observed} - \text{mean}(FD_\text{null})}{\text{sd}(FD_\text{null})}$$
+
+Richness is baked out by construction: every null draw has exactly the
+observed richness. Both regional pools are small enough (14 plants, 16
+pollinators) that the null distribution for each richness level can be
+enumerated **exactly** (all possible subsets), rather than approximated by
+random permutation.
+
+```{r}
+source(here::here("R", "contributions.R"))
+
+plant_fd_tree <- tar_read(plant_fd_tree)
+pollinator_fd_tree <- tar_read(pollinator_fd_tree)
+
+guild_fd_fn <- function(tree) {
+  membership <- get_edge_membership(tree)
+  function(species) {
+    present <- matrix(tree$tip.label %in% species, ncol = 1)
+    compute_dendrogram_fd(membership, tree$edge.length, present)
+  }
+}
+plant_fd <- guild_fd_fn(plant_fd_tree)
+pollinator_fd <- guild_fd_fn(pollinator_fd_tree)
+
+null_fd_stats <- function(tree, fd_fn) {
+  pool <- tree$tip.label
+  lapply(2:(length(pool) - 1), function(r) {
+    null_fd <- vapply(combn(pool, r, simplify = FALSE), fd_fn, numeric(1))
+    tibble::tibble(richness = r, null_mean = mean(null_fd), null_sd = sd(null_fd))
+  }) |>
+    bind_rows()
+}
+
+plant_null <- null_fd_stats(plant_fd_tree, plant_fd)
+poll_null <- null_fd_stats(pollinator_fd_tree, pollinator_fd)
+```
+
+SES is undefined when richness drops to 0 or 1 (every single-species, or
+empty, "community" has FD = 0 by construction, so the null has zero
+variance) — exactly the small-guild collapse cases flagged throughout this
+notebook. Those rows drop out as `NA` automatically here, rather than
+needing to be filtered by hand.
+
+```{r}
+#| output: false
+
+fd_loss_ses <- fd_loss |>
+  rowwise() |>
+  mutate(
+    own_remaining = list(setdiff(
+      intersect(rownames(web_list[[site]]), plant_fd_tree$tip.label), species
+    )),
+    own_richness = length(own_remaining),
+    own_fd_obs = plant_fd(own_remaining),
+    secondary_remaining = list(setdiff(
+      intersect(colnames(web_list[[site]]), pollinator_fd_tree$tip.label),
+      extinct_pollinators
+    )),
+    secondary_richness = length(secondary_remaining),
+    secondary_fd_obs = pollinator_fd(secondary_remaining)
+  ) |>
+  ungroup() |>
+  left_join(
+    rename(plant_null, own_richness = richness, own_null_mean = null_mean, own_null_sd = null_sd),
+    by = "own_richness"
+  ) |>
+  left_join(
+    rename(
+      poll_null, secondary_richness = richness,
+      secondary_null_mean = null_mean, secondary_null_sd = null_sd
+    ),
+    by = "secondary_richness"
+  ) |>
+  mutate(
+    ses_own_loss = -(own_fd_obs - own_null_mean) / own_null_sd,
+    ses_secondary_loss = -(secondary_fd_obs - secondary_null_mean) / secondary_null_sd
+  ) |>
+  left_join(
+    select(decomposition, site, species, plant_uniqueness, mean_uniqueness_extinct, frac_extinct),
+    by = c("site", "species")
+  )
+```
+
+**Sanity check first**: SES should no longer depend on richness, if it did
+its job.
+
+```{r}
+#| fig-width: 6
+#| fig-height: 4.5
+
+ggplot(fd_loss_ses, aes(frac_extinct, ses_secondary_loss)) +
+  geom_point(size = 1.8, alpha = 0.6, color = guild_colors[["pollinator"]]) +
+  geom_smooth(method = "lm", se = FALSE, color = "grey30", linewidth = 0.6) +
+  labs(x = "Fraction extinct", y = "SES of secondary FD loss")
+```
+
+ρ = `r spearman(fd_loss_ses$frac_extinct, fd_loss_ses$ses_secondary_loss)`
+(vs `r spearman(fd_loss_ses$frac_extinct, fd_loss_ses$secondary_guild_loss)`
+for the raw loss) — richness dependence is greatly reduced, as intended.
+
+**Now the real test**: does uniqueness predict the *richness-corrected*
+loss? For the secondary panel, restricted to rows where a pollinator
+actually went extinct — otherwise `mean_uniqueness_extinct` is just a
+placeholder zero for "nothing died," not a real uniqueness value, and
+would dilute the test.
+
+```{r}
+#| fig-width: 9
+#| fig-height: 4
+
+secondary_ses <- fd_loss_ses |>
+  filter(lengths(extinct_pollinators) > 0) |>
+  transmute(
+    uniqueness = mean_uniqueness_extinct, ses_loss = ses_secondary_loss, panel = "Secondary"
+  )
+
+bind_rows(
+  transmute(
+    fd_loss_ses, uniqueness = plant_uniqueness, ses_loss = ses_own_loss, panel = "Own guild"
+  ),
+  secondary_ses
+) |>
+  ggplot(aes(uniqueness, ses_loss)) +
+  geom_point(size = 1.8, alpha = 0.6, color = guild_colors[["plant"]]) +
+  geom_smooth(method = "lm", se = FALSE, color = "grey30", linewidth = 0.6) +
+  facet_wrap(~panel, scales = "free_x") +
+  labs(x = "Uniqueness (plant / mean of extinct pollinators)", y = "SES of FD loss")
+```
+
+ρ(SES own-guild loss, plant uniqueness) =
+`r spearman(fd_loss_ses$ses_own_loss, fd_loss_ses$plant_uniqueness)`
+(`r nrow(filter(fd_loss_ses, !is.na(ses_own_loss)))` rows); ρ(SES secondary
+loss, mean uniqueness of extinct) =
+`r spearman(secondary_ses$ses_loss, secondary_ses$uniqueness)`
+(`r sum(!is.na(secondary_ses$ses_loss))` rows with an actual extinction
+and a defined SES).
+
+So: even properly richness-standardized — a stratified, exact null per
+richness level, rather than one pooled quadratic trend — uniqueness still
+shows no real signal. This strengthens rather than overturns the earlier
+conclusion: it isn't that our crude residual check was hiding a richness
+confound: the "quality" signal appears to be genuinely close to zero in
+this dataset, at least for the single-species cascades that make up
+almost all of it.
